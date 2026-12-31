@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <application
-        android:label="Orbit"
+        android:label="${appName}"
         android:icon="@mipmap/launcher_icon">
         <activity
             android:name="com.mohammad.alaa.orbit.MainActivity"

@@ -1,0 +1,213 @@
+name: Build & Publish Signed Release APK
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Build environment (release = official signed, dev = side-by-side signed dev)"
+        type: choice
+        default: release
+        options:
+          - release
+          - dev
+      tag:
+        description: "Optional GitHub Release tag to attach APKs (release only; ignored for dev)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build configuration
+        id: config
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            BUILD_ENV="release"
+            RELEASE_TAG="${{ github.event.release.tag_name }}"
+          else
+            BUILD_ENV="${{ inputs.env }}"
+            if [ "$BUILD_ENV" = "release" ]; then
+              RELEASE_TAG="${{ inputs.tag }}"
+            else
+              RELEASE_TAG=""
+            fi
+          fi
+
+          PUBSPEC_VERSION=$(grep -E '^version:' pubspec.yaml | head -n 1 | awk '{print $2}' | cut -d'+' -f1 | tr -d '\r')
+          if [ "$BUILD_ENV" = "release" ] && [ -n "$RELEASE_TAG" ]; then
+            VERSION="${RELEASE_TAG#v}"
+          else
+            VERSION="$PUBSPEC_VERSION"
+          fi
+
+          echo "build_env=$BUILD_ENV" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved env=$BUILD_ENV, version=$VERSION, tag=${RELEASE_TAG:-<none>}"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Validate required signing secrets
+        shell: bash
+        env:
+          BUILD_ENV: ${{ steps.config.outputs.build_env }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          DEV_KEYSTORE_BASE64: ${{ secrets.DEV_KEYSTORE_BASE64 }}
+          DEV_KEYSTORE_PASSWORD: ${{ secrets.DEV_KEYSTORE_PASSWORD }}
+          DEV_KEY_ALIAS: ${{ secrets.DEV_KEY_ALIAS }}
+          DEV_KEY_PASSWORD: ${{ secrets.DEV_KEY_PASSWORD }}
+        run: |
+          missing=()
+          if [ "$BUILD_ENV" = "release" ]; then
+            [ -z "$KEYSTORE_BASE64" ] && missing+=("KEYSTORE_BASE64")
+            [ -z "$KEYSTORE_PASSWORD" ] && missing+=("KEYSTORE_PASSWORD")
+            [ -z "$KEY_ALIAS" ] && missing+=("KEY_ALIAS")
+            [ -z "$KEY_PASSWORD" ] && missing+=("KEY_PASSWORD")
+          else
+            [ -z "$DEV_KEYSTORE_BASE64" ] && missing+=("DEV_KEYSTORE_BASE64")
+            [ -z "$DEV_KEYSTORE_PASSWORD" ] && missing+=("DEV_KEYSTORE_PASSWORD")
+            [ -z "$DEV_KEY_ALIAS" ] && missing+=("DEV_KEY_ALIAS")
+            [ -z "$DEV_KEY_PASSWORD" ] && missing+=("DEV_KEY_PASSWORD")
+          fi
+
+          if [ ${#missing[@]} -ne 0 ]; then
+            echo "::error::Missing required GitHub Actions secrets for env='$BUILD_ENV': ${missing[*]}"
+            exit 1
+          fi
+          echo "All required signing secrets for '$BUILD_ENV' are present."
+
+      - name: Prepare signing keystore and properties
+        shell: bash
+        env:
+          BUILD_ENV: ${{ steps.config.outputs.build_env }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          DEV_KEYSTORE_BASE64: ${{ secrets.DEV_KEYSTORE_BASE64 }}
+          DEV_KEYSTORE_PASSWORD: ${{ secrets.DEV_KEYSTORE_PASSWORD }}
+          DEV_KEY_ALIAS: ${{ secrets.DEV_KEY_ALIAS }}
+          DEV_KEY_PASSWORD: ${{ secrets.DEV_KEY_PASSWORD }}
+        run: |
+          if [ "$BUILD_ENV" = "release" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/orbit-release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            cat <<EOF > android/key.properties
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=$KEYSTORE_PATH
+          EOF
+          else
+            KEYSTORE_PATH="$RUNNER_TEMP/orbit-dev.jks"
+            printf '%s' "$DEV_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            cat <<EOF > android/dev_key.properties
+          storePassword=$DEV_KEYSTORE_PASSWORD
+          keyPassword=$DEV_KEY_PASSWORD
+          keyAlias=$DEV_KEY_ALIAS
+          storeFile=$KEYSTORE_PATH
+          EOF
+          fi
+
+      - name: Prepare .env asset (if configured via secrets)
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ ! -f .env ]; then
+            if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ]; then
+              cat <<EOF > .env
+          SUPABASE_URL=$SUPABASE_URL
+          SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY
+          EOF
+              echo "Created temporary .env from GitHub Actions secrets."
+            else
+              echo "::error::Missing .env file. Add SUPABASE_URL and SUPABASE_ANON_KEY to GitHub Actions Secrets so Flutter can bundle the .env asset."
+              exit 1
+            fi
+          fi
+
+      - name: Get Flutter dependencies
+        run: flutter pub get
+
+      - name: Build Split APKs
+        shell: bash
+        env:
+          BUILD_ENV: ${{ steps.config.outputs.build_env }}
+        run: |
+          if [ "$BUILD_ENV" = "dev" ]; then
+            flutter build apk --release --split-per-abi --dart-define=APP_ENV=dev
+          else
+            flutter build apk --release --split-per-abi
+          fi
+
+      - name: Stage named Split APKs
+        shell: bash
+        env:
+          BUILD_ENV: ${{ steps.config.outputs.build_env }}
+          VERSION: ${{ steps.config.outputs.version }}
+        run: |
+          mkdir -p dist
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            src="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            if [ ! -f "$src" ]; then
+              echo "::error::Expected split APK not found: $src"
+              exit 1
+            fi
+            if [ "$BUILD_ENV" = "dev" ]; then
+              dest="dist/Orbit Dev ${VERSION}-dev-${abi}.apk"
+            else
+              dest="dist/Orbit ${VERSION}-${abi}.apk"
+            fi
+            cp "$src" "$dest"
+          done
+          ls -lh dist/
+
+      - name: Upload Split APKs as Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbit-${{ steps.config.outputs.build_env }}-apks-${{ steps.config.outputs.version }}
+          path: dist/*.apk
+          retention-days: 14
+
+      - name: Attach Release Split APKs to GitHub Release
+        if: steps.config.outputs.build_env == 'release' && steps.config.outputs.release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.config.outputs.release_tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/*.apk --clobber
+
+      - name: Cleanup temporary signing files
+        if: always()
+        shell: bash
+        run: |
+          rm -f android/key.properties android/dev_key.properties "$RUNNER_TEMP"/*.jks .env

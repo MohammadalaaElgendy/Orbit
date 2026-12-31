@@ -51,11 +51,18 @@ GoogleService-Info.plist
 firebase_options.dart
 
 # Private signing keys
+android/key.properties
+android/dev_key.properties
+**/*.jks
+**/*.keystore
+**/*.p12
+**/*.pfx
 *.jks
 *.keystore
 *.p12
 *.pfx
 key.properties
+dev_key.properties
 
 # Android local properties
 android/local.properties
